@@ -8,7 +8,7 @@ on:
 
 concurrency:
   group: cryptonex-build-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build_and_test:
@@ -90,7 +90,7 @@ jobs:
           echo "Detected project root: $PROJECT_DIR"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-      - name: Patch dependencies, themes, launcher icon, Username Generator, Vault UI, and Cainari-Factory branding
+      - name: Patch dependencies, themes, launcher icon, Username Generator, Vault UI, dynamic year, and Cainari-Factory branding
         shell: bash
         run: |
           set -euo pipefail
@@ -1587,7 +1587,7 @@ jobs:
                   brand_replacements += file_hits
                   brand_touched_files.append((gpath, file_hits))
 
-          # 9e. Unify signature brand footer to match SaveBox ("© 2026 Istratii • Cainari-Factory", centered, cyan brand)
+          # 9e. Unify signature brand footer with dynamic current year ("© <YEAR> Istratii • Cainari-Factory", centered, cyan brand)
           def build_signature_footer_kt(indent, disclaimer_expr=None):
               lines = [
                   f"{indent}androidx.compose.foundation.layout.Column(",
@@ -1610,7 +1610,7 @@ jobs:
                   f"{indent}                    fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold",
                   f"{indent}                )",
                   f"{indent}            )",
-                  f'{indent}            append("© 2026 Istratii • ")',
+                  f'{indent}            append("© ${{java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)}} Istratii • ")',
                   f"{indent}            pop()",
                   f"{indent}            pushStyle(",
                   f"{indent}                androidx.compose.ui.text.SpanStyle(",
@@ -1769,7 +1769,12 @@ jobs:
               if not path.exists():
                   continue
               text = path.read_text(encoding="utf-8")
-              updated, count = re.subn(r"versionCode\s*[= ]\s*\d+", f"versionCode {version_code}", text, count=1)
+              updated, count = re.subn(
+                  r"(versionCode\s*[= ]\s*)\d+",
+                  lambda m: f"{m.group(1)}{version_code}",
+                  text,
+                  count=1
+              )
               if count != 1:
                   raise SystemExit(f"versionCode declaration not found in {path}")
               path.write_text(updated, encoding="utf-8")
@@ -1939,7 +1944,7 @@ jobs:
           script: ./run_emulator_test.sh
 
       - name: Check application crash logs across all stages
-        if: always() && (steps.emulator.outcome == 'success' || steps.emulator.outcome == 'failure')
+        if: always() && (steps.emulator.outcome == 'success' || steps.emulator.outcome == 'failure' || steps.emulator.outcome == 'cancelled')
         shell: bash
         run: |
           set -euo pipefail
@@ -1950,9 +1955,9 @@ jobs:
               continue
             fi
             FOUND_LOG=1
-            if grep -q "FATAL EXCEPTION" "$LOG_FILE" && grep -q "$APP_PACKAGE" "$LOG_FILE"; then
+            if grep -A 12 "FATAL EXCEPTION" "$LOG_FILE" | grep -q "$APP_PACKAGE"; then
               echo "CRASH DETECTED IN $LOG_FILE for $APP_PACKAGE"
-              grep -B 5 -A 35 "FATAL EXCEPTION" "$LOG_FILE"
+              grep -B 3 -A 35 "FATAL EXCEPTION" "$LOG_FILE"
               exit 1
             fi
           done
