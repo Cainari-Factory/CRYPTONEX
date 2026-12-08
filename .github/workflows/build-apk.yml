@@ -1610,7 +1610,7 @@ jobs:
                   f"{indent}                    fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold",
                   f"{indent}                )",
                   f"{indent}            )",
-                  f'{indent}            append("© ${{java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)}} Istratii • ")',
+                  f'{indent}            append("© " + java.util.Calendar.getInstance().get(java.util.Calendar.YEAR) + " Istratii • ")',
                   f"{indent}            pop()",
                   f"{indent}            pushStyle(",
                   f"{indent}                androidx.compose.ui.text.SpanStyle(",
