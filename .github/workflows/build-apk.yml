@@ -1,0 +1,381 @@
+name: Build and Test CRYPTONEX APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: cryptonex-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build_and_test:
+    name: Build and Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate and safely extract source archive
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PREFERRED_ZIP="CRYPTONEX-v1-source-fixed-secure-random.zip"
+          if [ -f "$PREFERRED_ZIP" ]; then
+            ZIP_FILE="$PREFERRED_ZIP"
+          else
+            mapfile -t ZIPS < <(find . -maxdepth 1 -type f -name '*.zip' | sort)
+            if [ "${#ZIPS[@]}" -eq 0 ]; then
+              echo "ERROR: No ZIP archive found in repository root"
+              ls -la
+              exit 1
+            elif [ "${#ZIPS[@]}" -gt 1 ]; then
+              echo "ERROR: Multiple ZIP archives found and preferred archive ($PREFERRED_ZIP) is missing:"
+              printf ' - %s\n' "${ZIPS[@]}"
+              exit 1
+            fi
+            ZIP_FILE="${ZIPS[0]}"
+          fi
+
+          echo "Using archive: $ZIP_FILE"
+          unzip -t -qq "$ZIP_FILE"
+
+          # Guard against path traversal (POSIX & Windows-style) and symlinks inside ZIP
+          python3 - "$ZIP_FILE" << 'PYEOF'
+          import os, re, stat, sys, zipfile
+
+          zip_path = sys.argv[1]
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              for info in zf.infolist():
+                  name = info.filename
+                  norm = name.replace("\\", "/")
+                  if (
+                      norm.startswith("/")
+                      or re.match(r"^[A-Za-z]:/", norm)
+                      or ".." in norm.split("/")
+                  ):
+                      raise RuntimeError(f"Unsafe path detected inside {zip_path}: {name}")
+                  mode = (info.external_attr >> 16) & 0xFFFF
+                  if stat.S_ISLNK(mode):
+                      raise RuntimeError(f"Symlink detected inside {zip_path}: {name}")
+          print(f"ZIP safety check passed for {zip_path}")
+          PYEOF
+
+          rm -rf extracted
+          mkdir -p extracted
+          unzip -q -o "$ZIP_FILE" -d extracted
+
+          SETTINGS_FILE=$(find extracted -maxdepth 3 -type f \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) | head -n 1)
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "ERROR: settings.gradle(.kts) not found inside archive"
+            find extracted -maxdepth 3
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+          if [ ! -d "$PROJECT_DIR/app" ]; then
+            echo "ERROR: app/ directory not found in $PROJECT_DIR"
+            find "$PROJECT_DIR" -maxdepth 3
+            exit 1
+          fi
+
+          echo "Detected project root: $PROJECT_DIR"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: temurin
+
+      - name: Accept Android SDK licenses and install packages
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -f "$SDKMANAGER" ]; then
+            echo "ERROR: Android SDK manager not found"
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Set unique APK versionCode
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$GITHUB_RUN_NUMBER" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          version_code = int(sys.argv[1])
+          candidates = [pathlib.Path("app/build.gradle"), pathlib.Path("app/build.gradle.kts")]
+          for path in candidates:
+              if not path.exists():
+                  continue
+              text = path.read_text(encoding="utf-8")
+              updated, count = re.subn(
+                  r"(versionCode\s*[= ]\s*)\d+",
+                  lambda m: f"{m.group(1)}{version_code}",
+                  text,
+                  count=1
+              )
+              if count != 1:
+                  raise SystemExit(f"versionCode declaration not found in {path}")
+              path.write_text(updated, encoding="utf-8")
+              print(f"Set {path} versionCode={version_code}")
+              break
+          else:
+              raise SystemExit("No app Gradle file found")
+          PY
+
+      - name: Build debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleDebug --no-daemon
+          else
+            gradle assembleDebug --no-daemon
+          fi
+
+      - name: Verify APK and detect package name
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK=$(find "${PROJECT_DIR}/app/build/outputs/apk/debug" -type f -name '*.apk' | head -n 1)
+          if [ -z "$APK" ]; then
+            echo "ERROR: APK was not generated"
+            exit 1
+          fi
+
+          AAPT2=$(find "${ANDROID_HOME}/build-tools" -name aapt2 | sort -V | tail -n 1)
+          if [ -z "$AAPT2" ]; then
+            echo "ERROR: aapt2 not found in ANDROID_HOME"
+            exit 1
+          fi
+
+          APP_PACKAGE=$("$AAPT2" dump badging "$APK" | sed -n "s/.*package: name='\([^']*\)'.*/\1/p")
+          if [ -z "$APP_PACKAGE" ]; then
+            echo "ERROR: Could not detect applicationId from $APK"
+            exit 1
+          fi
+
+          echo "APK generated: $APK"
+          echo "Detected package: $APP_PACKAGE"
+          ls -lh "$APK"
+
+          echo "APK_PATH=$APK" >> "$GITHUB_ENV"
+          echo "APP_PACKAGE=$APP_PACKAGE" >> "$GITHUB_ENV"
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CRYPTONEX-debug-apk
+          path: ${{ env.APK_PATH }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Enable KVM for Android Emulator
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Prepare emulator test script (Dark Mode, Light Mode & Monkey)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat << 'EOF' > run_emulator_test.sh
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          mkdir -p test-results
+          echo "Installing APK: $APK_PATH ($APP_PACKAGE)"
+          adb install -r "$APK_PATH"
+          sleep 3
+          LAUNCH_COMPONENT=$(adb shell cmd package resolve-activity --brief \
+            -a android.intent.action.MAIN \
+            -c android.intent.category.LAUNCHER \
+            "$APP_PACKAGE" | tail -n 1 | tr -d '\r')
+          if [[ "$LAUNCH_COMPONENT" != */* ]]; then
+            echo "ERROR: Could not resolve launcher activity for $APP_PACKAGE: $LAUNCH_COMPONENT"
+            adb shell dumpsys package "$APP_PACKAGE" | tail -n 120 || true
+            exit 1
+          fi
+          echo "Resolved launcher: $LAUNCH_COMPONENT"
+
+          # --- 1. Dark Mode Launch Test ---
+          echo "=== Test 1: Dark Mode Launch ==="
+          adb shell cmd uimode night yes
+          adb shell am force-stop "$APP_PACKAGE" || true
+          adb logcat -c
+          adb shell am start -W -n "$LAUNCH_COMPONENT"
+          sleep 5
+          adb exec-out screencap -p > test-results/01_launch_dark.png
+          adb logcat -d > test-results/logcat_dark.txt
+          DARK_PID=$(adb shell pidof "$APP_PACKAGE" | tr -d '\r' || true)
+          echo "Dark mode PID: ${DARK_PID:-NONE}"
+          if [ -z "$DARK_PID" ]; then
+            echo "ERROR: $APP_PACKAGE crashed or failed to start in Dark Mode"
+            exit 1
+          fi
+
+          # --- 2. Light Mode Launch Test ---
+          echo "=== Test 2: Light Mode Launch ==="
+          adb shell am force-stop "$APP_PACKAGE" || true
+          adb shell cmd uimode night no
+          adb logcat -c
+          adb shell am start -W -n "$LAUNCH_COMPONENT"
+          sleep 5
+          adb exec-out screencap -p > test-results/02_launch_light.png
+          adb logcat -d > test-results/logcat_light.txt
+          LIGHT_PID=$(adb shell pidof "$APP_PACKAGE" | tr -d '\r' || true)
+          echo "Light mode PID: ${LIGHT_PID:-NONE}"
+          if [ -z "$LIGHT_PID" ]; then
+            echo "ERROR: $APP_PACKAGE crashed or failed to start in Light Mode"
+            exit 1
+          fi
+
+          # --- 3. Monkey Stress Test (strict, no || true) ---
+          echo "=== Test 3: Monkey Stress Test ==="
+          adb logcat -c
+          set +e
+          adb shell monkey \
+            -p "$APP_PACKAGE" \
+            --pct-syskeys 0 \
+            --pct-appswitch 0 \
+            --throttle 100 \
+            -s 150 \
+            -v 150 \
+            > test-results/monkey.log 2>&1
+          MONKEY_EXIT=$?
+          set -e
+          sleep 3
+          adb exec-out screencap -p > test-results/03_after_stress_test.png
+          adb logcat -d > test-results/logcat_monkey.txt
+
+          AFTER_PID=$(adb shell pidof "$APP_PACKAGE" | tr -d '\r' || true)
+          echo "Monkey exit code: $MONKEY_EXIT | Post-stress PID: ${AFTER_PID:-NONE}"
+
+          if [ "$MONKEY_EXIT" -ne 0 ] || [ -z "$AFTER_PID" ]; then
+            echo "ERROR: Monkey stress test failed (exit=$MONKEY_EXIT, pid=${AFTER_PID:-NONE})"
+            tail -n 60 test-results/monkey.log
+            exit 1
+          fi
+
+          echo "All emulator tests (Dark Mode, Light Mode, Monkey) passed!"
+          EOF
+          chmod +x run_emulator_test.sh
+
+      - name: Run Android Emulator (Dark Mode, Light Mode & Monkey Stress Test)
+        id: emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: ./run_emulator_test.sh
+
+      - name: Check application crash logs across all stages
+        if: always() && (steps.emulator.outcome == 'success' || steps.emulator.outcome == 'failure' || steps.emulator.outcome == 'cancelled')
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          FOUND_LOG=0
+          for LOG_FILE in test-results/logcat_dark.txt test-results/logcat_light.txt test-results/logcat_monkey.txt; do
+            if [ ! -f "$LOG_FILE" ]; then
+              continue
+            fi
+            FOUND_LOG=1
+            if grep -A 12 "FATAL EXCEPTION" "$LOG_FILE" | grep -q "$APP_PACKAGE"; then
+              echo "CRASH DETECTED IN $LOG_FILE for $APP_PACKAGE"
+              grep -B 3 -A 35 "FATAL EXCEPTION" "$LOG_FILE"
+              exit 1
+            fi
+          done
+
+          if [ "$FOUND_LOG" -eq 0 ]; then
+            echo "ERROR: No logcat files were generated"
+            exit 1
+          fi
+
+          echo "No fatal exceptions detected in dark, light, or stress test logs"
+
+      - name: Upload test screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CRYPTONEX-test-report
+          path: test-results/
+          if-no-files-found: warn
+          retention-days: 14
+
+  release:
+    name: Publish Release
+    needs: build_and_test
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download verified debug APK
+        uses: actions/download-artifact@v4
+        with:
+          name: CRYPTONEX-debug-apk
+          path: verified-apk
+
+      - name: Verify downloaded APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK=$(find verified-apk -type f -name '*.apk' | head -n 1)
+          if [ -z "$APK" ]; then
+            echo "ERROR: Verified APK not found"
+            exit 1
+          fi
+
+          echo "Ready to publish release: $APK"
+          ls -lh "$APK"
+
+      - name: Publish APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: CRYPTONEX — Cainari-Factory v1.0.${{ github.run_number }}
+          prerelease: false
+          make_latest: true
+          files: verified-apk/*.apk
+          fail_on_unmatched_files: true
+          generate_release_notes: true
